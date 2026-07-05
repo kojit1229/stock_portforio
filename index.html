@@ -111,6 +111,21 @@ textarea{min-height:76px;resize:vertical}
 .disc.rule{color:var(--muted);border-color:var(--line)}
 .disc.free{color:var(--bench);border-color:var(--bench)}
 .hidden{display:none!important}
+.riskline{grid-column:1/-1;font-size:12.5px;color:var(--muted);padding:2px 2px 0}
+.riskline b{font-family:var(--mono);color:var(--ink)}
+.badge{white-space:nowrap}
+.badge.breach{border-color:var(--up);color:var(--up)}
+.banner.breach-banner{border-color:var(--up);background:rgba(232,93,74,.1);color:var(--up)}
+tr.row-breach td{background:rgba(232,93,74,.07)}
+.prow.breach{background:rgba(232,93,74,.1);border-radius:8px}
+.prow.breach input{border-color:var(--up)}
+/* プロセス×結果 2×2 */
+table.matrix{table-layout:fixed}
+table.matrix th{text-align:center;color:var(--muted);font-weight:400;padding:6px 4px}
+table.matrix td.mcell{text-align:center;border-top:1px solid var(--line);padding:12px 4px}
+table.matrix td.mcell b{font-size:22px;font-weight:600;font-family:var(--mono)}
+table.matrix td.mcell small{display:block;font-size:11px;color:var(--muted);margin-top:2px}
+table.matrix td.warn-cell{background:rgba(217,164,65,.07)}
 
 /* ---- ポジション ---- */
 table{width:100%;border-collapse:collapse;font-size:14px}
@@ -314,7 +329,7 @@ var state = load();
 // UI 状態(永続化しない)
 var ui = {
   tab: "home",
-  form: { side:"buy", conviction:3, tags:[], discipline:"" },
+  form: { side:"buy", conviction:3, tags:[], discipline:"", thesis:"" },
   modal: null
 };
 
@@ -370,6 +385,10 @@ function calcPositions(trades){
           var lot = p.lot;
           var invested = lot.buys.reduce(function(s,b){ return s + b.price*b.qty + b.fee; },0);
           var pnlPct = invested>0 ? lot.realized/invested : 0;
+          // 初期リスク(1R)= 最初の買いの (エントリー − ストップ) × 株数。Van Tharp流に建玉時点で確定。
+          var fb = lot.buys[0];
+          var initialRisk = (fb && fb.stopPrice!=null) ? (fb.price - fb.stopPrice)*fb.qty : null;
+          if(initialRisk!=null && initialRisk<=0) initialRisk=null; // ストップがエントリー以上=リスク定義不能
           closedLots.push({
             code:code, name:lot.name, openDate:lot.openDate, closeDate:t.date,
             invested:invested, pnl:lot.realized, pnlPct:pnlPct,
@@ -377,7 +396,11 @@ function calcPositions(trades){
             reason:lot.reason, conviction:lot.conviction, tags:lot.tags,
             discipline:t.discipline||"", disciplineNote:t.disciplineNote||"",
             buys:lot.buys, sells:lot.sells,
-            effectiveStop: lot.buys.length ? lot.buys[lot.buys.length-1].stopPrice : null
+            effectiveStop: lot.buys.length ? lot.buys[lot.buys.length-1].stopPrice : null,
+            initialRisk: initialRisk,
+            rMultiple: (initialRisk ? lot.realized/initialRisk : null),
+            // 仮説成否(プロセス)は決済時の申告。結果(pnl)とは独立に記録して結果バイアスを排除。
+            thesisPlayedOut: (t.thesisPlayedOut===true ? true : (t.thesisPlayedOut===false ? false : null))
           });
         }
         p.avgCost = 0; p.lot = null;
@@ -474,6 +497,75 @@ function calcReviewStats(closedLots){
     expectancy: expectancy,
     cross: cross
   };
+}
+
+// ②-a R倍数(リスク基準)評価 ── クローズロットの pnl を初期リスク(1R)で割った分布
+function calcRStats(closedLots){
+  var withR = closedLots.filter(function(l){ return l.rMultiple!=null; });
+  var n = withR.length;
+  var noRisk = closedLots.length - n; // ストップ未設定等でR算出不能な件数
+  if(!n) return { n:0, noRisk:noRisk, expectancyR:null, avgWinR:null, avgLossR:null, buckets:[] };
+  var rs = withR.map(function(l){ return l.rMultiple; });
+  var wins = rs.filter(function(r){ return r>0; });
+  var loses = rs.filter(function(r){ return r<=0; });
+  function avg(a){ return a.length ? a.reduce(function(s,x){return s+x;},0)/a.length : null; }
+  // 分布バケット
+  var defs = [
+    { label:"≤ −1R", test:function(r){return r<=-1;} },
+    { label:"−1〜0R", test:function(r){return r>-1 && r<=0;} },
+    { label:"0〜1R",  test:function(r){return r>0 && r<=1;} },
+    { label:"1〜2R",  test:function(r){return r>1 && r<=2;} },
+    { label:"2〜3R",  test:function(r){return r>2 && r<=3;} },
+    { label:"≥ 3R",   test:function(r){return r>3;} }
+  ];
+  var buckets = defs.map(function(d){ return { label:d.label, count:rs.filter(d.test).length }; });
+  return {
+    n:n, noRisk:noRisk,
+    expectancyR: avg(rs),
+    avgWinR: avg(wins),
+    avgLossR: avg(loses),
+    buckets: buckets
+  };
+}
+
+// ③ プロセス × 結果 の2×2 ── 仮説成否(プロセス)と損益(結果)を分離
+function calcProcessOutcome(closedLots){
+  var q = { // thesis / pnl
+    skillWin:0,   // 仮説◯ × 利益 = 実力
+    luckyWin:0,   // 仮説× × 利益 = 幸運(危険な成功)
+    unlucky:0,    // 仮説◯ × 損失 = 不運
+    expected:0,   // 仮説× × 損失 = 想定内
+    unknown:0     // 仮説未申告
+  };
+  var thesisTrue=0, thesisRated=0;
+  closedLots.forEach(function(l){
+    if(l.thesisPlayedOut===null || l.thesisPlayedOut===undefined){ q.unknown++; return; }
+    thesisRated++;
+    if(l.thesisPlayedOut===true) thesisTrue++;
+    var win = l.pnl>=0;
+    if(l.thesisPlayedOut===true && win) q.skillWin++;
+    else if(l.thesisPlayedOut===false && win) q.luckyWin++;
+    else if(l.thesisPlayedOut===true && !win) q.unlucky++;
+    else q.expected++;
+  });
+  return { q:q, thesisHitRate: thesisRated ? thesisTrue/thesisRated : null, rated:thesisRated };
+}
+// ロットの結果象限ラベル(スタンプ副題)
+function quadrantLabel(lot){
+  var win = lot.pnl>=0;
+  if(lot.thesisPlayedOut===true)  return win ? "実力(的中×利)" : "不運(的中×損)";
+  if(lot.thesisPlayedOut===false) return win ? "幸運(外れ×利)" : "想定内(外れ×損)";
+  return win ? "利益" : "損失"; // 仮説未申告(旧データ)
+}
+
+// ① 保有ポジションのライブ・ストップ抵触 / 建玉リスク
+function positionRisk(state, pos){
+  var pi = priceInfo(state, pos.code, pos.avgCost);
+  var stop = pos.lastStop;
+  var breach = (stop!=null && pi.known && pi.price < stop); // 現値がストップ割れ(ロングのみ)
+  // 現時点でストップ執行された場合の想定損失(建玉リスク)
+  var openRisk = (stop!=null) ? (pos.avgCost - stop)*pos.qty : null;
+  return { price:pi.price, known:pi.known, stop:stop, breach:breach, openRisk:openRisk };
 }
 
 // 3.5 タグ別集計(複数タグは各タグに全額計上=二重計上)
@@ -757,6 +849,7 @@ function buildInputTab(){
     '<div class="field buy-only"><label>ストップ価格(必須)</label><input name="stopPrice" type="text" inputmode="decimal" placeholder="2,150"></div>'+
     '<div class="field buy-only"><label>撤退条件</label><input name="exitNote" type="text" placeholder="直近安値割れで撤退"></div>'+
     '<div class="field buy-only full"><label>追加条件(任意)</label><input name="addRule" type="text" placeholder="高値2,720ブレイクで+100株"></div>'+
+    '<div class="riskline buy-only hidden" id="risk-info"></div>'+
     '<div class="warn buy-only hidden" id="pyramid-warn"></div>'+
     '<div class="field buy-only full"><label>売買理由 <span class="reason-hint">── 未来の自分への申し送り</span></label>'+
       '<textarea name="reason" placeholder="なぜ今このポジションを取るのか"></textarea></div>'+
@@ -769,6 +862,10 @@ function buildInputTab(){
       '<button type="button" data-val="discretion">裁量介入</button></div></div>'+
     '<div class="field sell-only full hidden"><label>裁量の場合、その理由(必須)</label>'+
       '<input name="disciplineNote" type="text" placeholder="ストップ前に投げた/条件未達で利確した 等"></div>'+
+    '<div class="field sell-only full hidden"><label>当初の仮説は実際に起きたか?(必須)</label><div class="seg" data-seg="thesis">'+
+      '<button type="button" data-val="true">仮説通り</button>'+
+      '<button type="button" data-val="false">仮説外れ</button></div>'+
+      '<span class="note" style="margin-top:4px">損益とは切り離して記録。「儲かった=正しかった」の結果バイアスを避けるため。</span></div>'+
   '</div>'+
   '<button type="submit" class="submit">記 帳</button>'+
   '<div class="note" style="margin-top:10px">裁量介入は禁止ではなく記録対象。ストップ価格で決済した場合との差額を「裁量の損益影響」として振り返りで集計します。</div>'+
@@ -800,10 +897,39 @@ function updateInputDynamic(){
     b.classList.remove("on-buy","on-sell");
     if(b.dataset.val===ui.form.discipline) b.classList.add(b.dataset.val==="rule"?"on-buy":"on-sell");
   });
+  document.querySelectorAll('[data-seg="thesis"] button').forEach(function(b){
+    b.classList.remove("on-buy","on-sell");
+    if(b.dataset.val===ui.form.thesis) b.classList.add(b.dataset.val==="true"?"on-buy":"on-sell");
+  });
   document.querySelectorAll("#tag-chips .chip[data-tag]").forEach(function(c){
     c.classList.toggle("on", ui.form.tags.indexOf(c.dataset.tag)>=0);
   });
   updatePyramidWarn();
+  updateRiskInfo();
+}
+// ② エントリー時のリスク量(1R)と総資産比を差分パッチで表示(買いのみ)
+function updateRiskInfo(){
+  var box=el("risk-info"); var form=el("trade-form"); if(!box||!form) return;
+  if(ui.form.side!=="buy"){ box.classList.add("hidden"); return; }
+  var qty=parseNum(form.qty.value), price=parseNum(form.price.value), stop=parseNum(form.stopPrice.value);
+  if(isNaN(qty)||isNaN(price)||isNaN(stop)||stop>=price){ box.classList.add("hidden"); return; }
+  var risk=(price-stop)*qty;
+  var tv=totalValue(state);
+  var pct=tv>0 ? risk/tv : null;
+  var heavy = pct!=null && pct>0.02; // 総資産の2%超は過大の目安
+  box.innerHTML='この取引の初期リスク(1R) <b>'+fmtYen(risk)+'</b>'+
+    (pct!=null ? ' ── 総資産の <b class="'+(heavy?"neg":"")+'">'+(pct*100).toFixed(1)+'%</b>'+
+      (heavy?' <span class="neg">(2%超:建玉過大の可能性)</span>':'') : '');
+  box.classList.remove("hidden");
+  box.classList.toggle("heavy", !!heavy);
+}
+// ① 価格更新モーダルで、入力値がストップを割ったら行を強調(ライブ)
+function updatePriceModalBreach(target){
+  var inp = target.closest("[data-price-code]"); if(!inp) return;
+  var row = inp.closest(".prow"); if(!row) return;
+  var stop = parseNum(inp.getAttribute("data-stop"));
+  var val = parseNum(inp.value);
+  row.classList.toggle("breach", !isNaN(stop) && !isNaN(val) && val<stop);
 }
 function updatePyramidWarn(){
   var box=el("pyramid-warn"); var form=el("trade-form"); if(!box||!form) return;
@@ -832,18 +958,29 @@ function renderPositions(){
     return { p:p, pi:pi, pct:pct };
   }).sort(function(a,b){ return b.pct-a.pct; });
 
+  var breaches=[];
   var rows = pos.length ? pos.map(function(x){
     var p=x.p, pi=x.pi;
+    var rk=positionRisk(state, p);
+    if(rk.breach) breaches.push({name:p.name||p.code, code:p.code, price:pi.price, stop:p.lastStop});
     var staleBadge = pi.known ? "" : '<span class="badge stale">価格未更新</span>';
+    var breachBadge = rk.breach ? '<div style="margin-top:3px"><span class="badge breach">抵触</span></div>' : '';
     var tagStr = (p.tags||[]).join("・");
-    return '<tr>'+
+    return '<tr'+(rk.breach?' class="row-breach"':'')+'>'+
       '<td class="tick">'+esc(p.name||p.code)+'<small>'+esc(p.code)+(tagStr?"・"+esc(tagStr):"")+'</small></td>'+
       '<td class="num">'+fmtInt(p.qty)+'</td>'+
       '<td class="num">'+fmtInt(p.avgCost)+'</td>'+
       '<td class="num">'+fmtInt(pi.price)+staleBadge+'</td>'+
-      '<td class="num">'+(p.lastStop!=null?fmtInt(p.lastStop):"—")+'</td>'+
+      '<td class="num">'+(p.lastStop!=null?fmtInt(p.lastStop):"—")+breachBadge+'</td>'+
       '<td class="num pct '+cls(x.pct)+'">'+fmtSignedPct(x.pct)+'</td></tr>';
   }).join("") : '';
+
+  // ① ライブ・ストップ抵触アラート(保有中に現値がストップを割った銘柄)
+  var breachBanner = breaches.length
+    ? '<div class="banner breach-banner">⚠ <b>ストップ抵触:'+breaches.length+'銘柄</b> ── ルール上は撤退局面です。<br>'+
+        breaches.map(function(b){ return esc(b.name)+'('+esc(b.code)+') 現値 '+fmtInt(b.price)+' < ストップ '+fmtInt(b.stop); }).join('<br>')+
+        '<div class="note" style="margin-top:6px;color:inherit">握り続ける判断は、売却時に「裁量介入」として記録されます。</div></div>'
+    : '';
 
   var priceDate = "";
   var dates=Object.keys(state.prices).map(function(k){return state.prices[k].date;}).filter(Boolean).sort();
@@ -866,6 +1003,7 @@ function renderPositions(){
   }).join("") : '<div class="empty">データなし</div>';
 
   el("tab-pos").innerHTML =
+    breachBanner+
     '<div class="section"><h2>保有ポジション</h2><div class="card">'+table+'</div></div>'+
     '<div class="section"><h2>タグ別サマリ</h2><div class="card tagbar">'+tagRows+
       '<div class="note" style="margin-top:8px">※複数タグ銘柄は各タグに全額計上(二重計上)</div></div></div>';
@@ -877,31 +1015,54 @@ function renderReview(){
   var lots=r.closedLots.slice().sort(function(a,b){ return a.closeDate<b.closeDate?1:-1; });
   var st=calcReviewStats(r.closedLots);
   var disc=calcDiscipline(r.closedLots);
+  var po=calcProcessOutcome(r.closedLots);
 
   var stats =
     '<div class="stats-row">'+
       score("勝率 / ペイオフレシオ", (st.winRate!=null?Math.round(st.winRate*100)+"%":"—")+" / "+(st.payoff!=null?st.payoff.toFixed(1):"—"), "")+
-      score("期待値/回", st.expectancy!=null?fmtSignedPct(st.expectancy):"—", st.expectancy!=null?cls(st.expectancy):"")+
+      score("仮説的中率", po.thesisHitRate!=null?Math.round(po.thesisHitRate*100)+"%":"—", "")+
       score("規律遵守率", disc.adherenceRate!=null?Math.round(disc.adherenceRate*100)+"%":"—", "")+
       score("裁量介入の影響", fmtSigned(disc.discretionImpact), cls(disc.discretionImpact))+
     '</div>';
+
+  // ③ プロセス × 結果 の2×2(仮説成否 × 損益)
+  var q=po.q;
+  var matrix = po.rated ?
+    '<div class="section"><h2>プロセス × 結果</h2><div class="card">'+
+      '<table class="matrix"><tr><th></th><th>利益</th><th>損失</th></tr>'+
+      '<tr><th>仮説◯</th>'+
+        '<td class="mcell"><b class="pos">'+q.skillWin+'</b><small>実力</small></td>'+
+        '<td class="mcell"><b>'+q.unlucky+'</b><small>不運</small></td></tr>'+
+      '<tr><th>仮説×</th>'+
+        '<td class="mcell warn-cell"><b class="'+(q.luckyWin>0?"neg":"")+'">'+q.luckyWin+'</b><small>幸運</small></td>'+
+        '<td class="mcell"><b>'+q.expected+'</b><small>想定内</small></td></tr>'+
+      '</table>'+
+      (q.luckyWin>0
+        ? '<div class="insight">読み: 「幸運」'+q.luckyWin+'件 ── 仮説が外れたのに勝ったトレード。再現性がなく、同じ入り方は次に損失化しやすい。プロセスを疑うこと。</div>'
+        : '<div class="insight">読み: 損益(結果)と仮説成否(プロセス)を分けて見る。勝ちの中の「幸運」を過大評価しないための2×2。</div>')+
+      (q.unknown?'<div class="note" style="margin-top:8px">※ 仮説成否 未申告 '+q.unknown+'件(旧データ)は集計対象外</div>':'')+
+    '</div></div>' : '';
 
   var cards = lots.length ? lots.map(function(l){
     var win=l.pnl>=0;
     var discBadge = l.discipline==="discretion"
       ? '<span class="disc free">裁量介入'+(l.disciplineNote?" ── "+esc(l.disciplineNote):"")+'</span>'
       : (l.discipline==="rule" ? '<span class="disc rule">ルール通り決済</span>' : '');
+    var rBadge = l.rMultiple!=null
+      ? '<span class="num '+cls(l.rMultiple)+'">'+(l.rMultiple>=0?"+":"")+l.rMultiple.toFixed(1)+'R</span>'
+      : '';
     return '<div class="lot">'+
       '<div class="head"><span class="tick">'+esc(l.name||l.code)+' <small style="display:inline">'+esc(l.code)+'</small></span>'+
         '<span class="meta">'+l.openDate+' → '+l.closeDate.slice(5)+'・'+l.holdDays+'日・確信度'+(l.conviction||"—")+'</span></div>'+
       (l.reason?'<blockquote>'+esc(l.reason)+'</blockquote>':'')+
-      '<div class="stamp '+(win?"win":"lose")+'">'+fmtSignedPct(l.pnlPct)+'<small>'+(win?"判断的中":"見立て外れ")+'</small></div>'+
+      '<div class="stamp '+(win?"win":"lose")+'">'+fmtSignedPct(l.pnlPct)+'<small>'+esc(quadrantLabel(l))+'</small></div>'+
       '<div class="foot"><span>投下 '+fmtYen(l.invested)+'</span>'+
-        '<span>損益 <span class="num '+cls(l.pnl)+'">'+fmtSigned(l.pnl)+'</span></span>'+discBadge+'</div>'+
+        '<span>損益 <span class="num '+cls(l.pnl)+'">'+fmtSigned(l.pnl)+'</span></span>'+
+        (rBadge?'<span>'+rBadge+'</span>':'')+discBadge+'</div>'+
     '</div>';
   }).join("") : '<div class="empty">確定した取引(クローズしたロット)はまだありません</div>';
 
-  el("tab-review").innerHTML = stats + cards;
+  el("tab-review").innerHTML = stats + matrix + cards;
 }
 
 /* ---- 分析 ---- */
@@ -925,6 +1086,32 @@ function renderAnalysis(){
         '。追加条件の精度を継続検証し、増し玉が損益を悪化させ始めたら追加を停止する。</div>':'')+
       '</div>'
     : '<div class="card"><div class="empty">増し玉を含むクローズロットがまだありません</div></div>';
+
+  // ② R倍数(リスク基準)評価
+  var rs=calcRStats(lots);
+  var rMaxCount = rs.buckets.reduce(function(m,b){return Math.max(m,b.count);},0)||1;
+  var rCard = rs.n
+    ? '<div class="card">'+
+        '<div class="stats-row" style="grid-template-columns:repeat(3,1fr)">'+
+          score("期待値", (rs.expectancyR>=0?"+":"")+rs.expectancyR.toFixed(2)+"R", cls(rs.expectancyR))+
+          score("平均勝ち", rs.avgWinR!=null?"+"+rs.avgWinR.toFixed(2)+"R":"—", "pos")+
+          score("平均負け", rs.avgLossR!=null?rs.avgLossR.toFixed(2)+"R":"—", "neg")+
+        '</div>'+
+        '<div class="tagbar" style="margin-top:6px">'+
+          rs.buckets.map(function(b){
+            var w=Math.round(b.count/rMaxCount*100);
+            var col = (b.label.indexOf("−")===0 || b.label==="−1〜0R") ? "var(--down)" : "var(--up)";
+            return '<div class="row"><span class="name">'+esc(b.label)+'</span>'+
+              '<span class="bar"><i style="width:'+w+'%;background:'+col+'"></i></span>'+
+              '<span class="val num">'+b.count+'件</span></div>';
+          }).join("")+
+        '</div>'+
+        '<div class="insight">読み: 1R=建玉時の (エントリー−ストップ)×株数。期待値'+
+          (rs.expectancyR>=0?"+":"")+rs.expectancyR.toFixed(2)+'R は「1回の取引で平均何単位のリスク分だけ増やせたか」。'+
+          '勝率より本質的で、+0.3R以上あれば試行を増やすほど資産は伸びる。</div>'+
+        (rs.noRisk?'<div class="note" style="margin-top:8px">※ ストップ未設定等でR算出不能 '+rs.noRisk+'件は集計対象外</div>':'')+
+      '</div>'
+    : '<div class="card"><div class="empty">ストップ価格付きのクローズロットがまだありません</div></div>';
 
   // 月次リターン棒
   var mr=calcMonthlyReturns(state), tpr=topixMonthlyReturns(state);
@@ -967,6 +1154,7 @@ function renderAnalysis(){
     : '<div class="card"><div class="empty">データなし</div></div>';
 
   el("tab-analysis").innerHTML =
+    '<div class="section"><h2>R倍数(リスク基準)評価</h2>'+rCard+'</div>'+
     '<div class="section"><h2>増し玉分析 ── 初期玉 vs 買い増し</h2>'+pyramidCard+'</div>'+
     '<div class="section"><h2>月次リターン vs TOPIX</h2>'+monthlyCard+'</div>'+
     '<div class="section"><h2>確信度 × 結果</h2>'+crossCard+'</div>'+
@@ -992,8 +1180,10 @@ function renderModal(){
     var pos=calcPositions(state.trades).positions;
     body = pos.length ? pos.map(function(p){
       var pi=state.prices[p.code];
-      return '<div class="prow"><div class="pn">'+esc(p.name||p.code)+'<small>'+esc(p.code)+' ・ 取得 '+fmtInt(p.avgCost)+'</small></div>'+
-        '<input type="text" inputmode="decimal" data-price-code="'+esc(p.code)+'" value="'+(pi?pi.price:"")+'"></div>';
+      var stopTxt = p.lastStop!=null ? ' ・ ストップ '+fmtInt(p.lastStop) : '';
+      var breach = (p.lastStop!=null && pi && +pi.price < p.lastStop);
+      return '<div class="prow'+(breach?" breach":"")+'"><div class="pn">'+esc(p.name||p.code)+'<small>'+esc(p.code)+' ・ 取得 '+fmtInt(p.avgCost)+stopTxt+'</small></div>'+
+        '<input type="text" inputmode="decimal" data-price-code="'+esc(p.code)+'" data-stop="'+(p.lastStop!=null?p.lastStop:"")+'" value="'+(pi?pi.price:"")+'"></div>';
     }).join("") : '<div class="empty">保有銘柄がありません</div>';
     body += '<div class="field" style="margin-top:14px"><label>価格の日付</label>'+
       '<input type="text" id="price-date" value="'+todayStr()+'"></div>';
@@ -1084,6 +1274,7 @@ document.addEventListener("click", function(e){
     if(kind==="side"){ ui.form.side=val; }
     if(kind==="conv"){ ui.form.conviction=+val; }
     if(kind==="disc"){ ui.form.discipline=val; }
+    if(kind==="thesis"){ ui.form.thesis=val; }
     updateInputDynamic(); return;
   }
   var chip=t.closest("#tag-chips .chip");
@@ -1111,7 +1302,8 @@ document.addEventListener("click", function(e){
 
 // input イベント(増し玉警告のライブ更新)
 document.addEventListener("input", function(e){
-  if(e.target.closest("#trade-form")) updatePyramidWarn();
+  if(e.target.closest("#trade-form")){ updatePyramidWarn(); updateRiskInfo(); }
+  if(e.target.closest(".prow")) updatePriceModalBreach(e.target);
   if(e.target.id==="import-file"){ doImport(e.target.files[0]); }
 }, false);
 document.addEventListener("change", function(e){
@@ -1159,12 +1351,14 @@ function submitTrade(form){
       if(!note){ alert("裁量介入の場合は理由の入力が必須です"); return; }
       trade.disciplineNote=note;
     }
+    if(f.thesis!=="true" && f.thesis!=="false"){ alert("当初の仮説が実際に起きたか(仮説通り/仮説外れ)を選択してください"); return; }
+    trade.thesisPlayedOut = (f.thesis==="true");
   }
 
   state.trades.push(trade);
   if(!save()){ alert("保存に失敗しました"); state.trades.pop(); return; }
   // フォームリセット
-  ui.form={ side:"buy", conviction:3, tags:[], discipline:"" };
+  ui.form={ side:"buy", conviction:3, tags:[], discipline:"", thesis:"" };
   buildInputTab();
   render();
   switchTab("pos");
@@ -1224,7 +1418,7 @@ function doImport(file){
       if(!confirm("現在のデータを全置換します。よろしいですか?")) return;
       state=migrate(data);
       if(!save()){ alert("保存失敗"); return; }
-      closeModal(); ui.form={side:"buy",conviction:3,tags:[],discipline:""}; buildInputTab(); render();
+      closeModal(); ui.form={side:"buy",conviction:3,tags:[],discipline:"",thesis:""}; buildInputTab(); render();
       alert("インポート完了");
     }catch(err){ alert("読み込み失敗: "+err.message); }
   };
