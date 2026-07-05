@@ -1,6 +1,6 @@
 /* 相場帳 Service Worker — cache-first(index.html のみ) */
 /* キャッシュ更新はこの CACHE 文字列のバージョンを上げる */
-var CACHE = "soubacho-v1";
+var CACHE = "soubacho-v2";
 var ASSETS = [
   "./",
   "./index.html",
