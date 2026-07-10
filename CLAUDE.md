@@ -42,6 +42,22 @@ vanilla JS 製の単一ページ PWA。外部ライブラリ・ビルド工程�
 - **マイナス/下落/損失 = 青緑 `#3FA37C`**
 - TOPIX = 琥珀 `#D9A441`
 
+## GitHub自動バックアップ(v_backup〜)
+
+- `save()`(localStorage書込の唯一の集約点)から30秒デバウンスでフックしている。`_skipNextBackupSchedule` フラグで、
+  バックアップ完了直後の自己保存(`lastBackupAt`更新等)が再度デバウンスを予約する無限ループを防いでいる。
+- バックアップ先は**このアプリ自身のリポジトリではなく**、ユーザーが指定する別のprivateリポジトリ
+  (`state.settings.backup.repoFullName`、`owner/repo`形式)。理由: このリポジトリはGitHub Pagesで公開されており、
+  中に置いたファイルは全てPages URLで閲覧可能なため、資産データの置き場にできない。
+  保存先パスは `stock_portforio/portfolio-state.json`(アプリ名でネームスペース、`BACKUP_PATH`定数)。
+- 純ロジック(base64・ハッシュ差分スキップ・デバウンス・URL/ヘッダ組立)は `index.html` の
+  `<!-- または /* --> ===== BACKUP:PURE:START ===== / ===== BACKUP:PURE:END =====` マーカーコメントで囲まれたブロックに集約されている。
+  **このブロックに `document`/`state`/`alert`/`confirm` 等のDOM・グローバル状態参照を持ち込まないこと** — `tests/backup.test.mjs`
+  がこのマーカーで囲まれた部分だけを抽出して直接評価するため(単一index.html構成を維持しつつテスト可能にする方式)。
+- TokenはlocalStorageに保存する(既存のGitHub連携が無いためこのアプリで新規に採用した方針)。バックアップ本体のJSON
+  (`backupSanitizedPayload`)およびエクスポートJSON(`doExport`)からは必ず除去する。
+- 復元は起動時 or 「GitHubから復元を確認」ボタンから。**上書きは必ず`confirm()`を経由**し、自動での黙った上書きはしない。
+
 ## テスト観点(変更後に手動検証)
 
 1. 移動平均法の avgCost 計算(手数料込み)
@@ -53,3 +69,5 @@ vanilla JS 製の単一ページ PWA。外部ライブラリ・ビルド工程�
 7. 増し玉警告(新avgCost > stopPrice)
 8. 裁量介入の影響額
 9. 必要CAGR
+10. GitHub自動バックアップ: `node tests/backup.test.mjs` で純ロジックを検証(node実行、外部依存なし)。
+    実push確認はMANUAL.md §7.4「初回実機確認手順」に沿って導入時に手動で行う。

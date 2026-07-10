@@ -280,11 +280,14 @@ function uid(prefix){
 /* =====================================================================
    2. STATE  (render より上で宣言 — TDZ回避)
    ===================================================================== */
+function defaultBackupSettings(){
+  return { repoFullName: "kojit1229/personal-data", token: "", autoSync: false, lastBackupAt: "", lastPushedHash: "" };
+}
 function defaultState(){
   return {
     version: 1,
     trades: [],
-    settings: { goalAmount: 50000000, goalDate: "2033-12-31" },
+    settings: { goalAmount: 50000000, goalDate: "2033-12-31", backup: defaultBackupSettings() },
     cashflows: [],
     prices: {},
     snapshots: [],
@@ -299,6 +302,9 @@ function migrate(data){
   d.version   = 1;
   d.trades    = Array.isArray(data.trades) ? data.trades : [];
   d.settings  = Object.assign(d.settings, data.settings||{});
+  // settings は浅いマージのため、backup サブオブジェクトの欠損キーを個別に補完し直す
+  // (旧データ・バックアップ復元データに一部キーしか無くても壊れないように)。
+  d.settings.backup = Object.assign(defaultBackupSettings(), d.settings.backup||{});
   d.cashflows = Array.isArray(data.cashflows) ? data.cashflows : [];
   d.prices    = data.prices && typeof data.prices==="object" ? data.prices : {};
   d.snapshots = Array.isArray(data.snapshots) ? data.snapshots : [];
@@ -317,12 +323,18 @@ function load(){
   }
 }
 // localStorage 書込はここ一箇所。書込前に stringify 成功を確認。
+// v_backup: 書込成功後、GitHub自動バックアップ(有効時)の30秒デバウンスをここから起動する。
+//           _skipNextBackupSchedule はバックアップ完了直後の自己保存(lastBackupAt更新等)が
+//           再度デバウンスを予約する無限ループを防ぐためのガード。
 function save(){
   var json;
   try{ json = JSON.stringify(state); }
   catch(e){ console.error("stringify failed — 書込中止", e); return false; }
-  try{ localStorage.setItem(LS_KEY, json); return true; }
+  try{ localStorage.setItem(LS_KEY, json); }
   catch(e){ console.error("localStorage 書込失敗", e); return false; }
+  if(_skipNextBackupSchedule){ _skipNextBackupSchedule = false; }
+  else if(typeof scheduleBackupIfNeeded === "function"){ scheduleBackupIfNeeded(); }
+  return true;
 }
 
 var state = load();
@@ -332,6 +344,7 @@ var ui = {
   form: { side:"buy", conviction:3, tags:[], discipline:"", thesis:"" },
   modal: null
 };
+var _skipNextBackupSchedule = false; // v_backup: save() 内の無限デバウンスループ防止フラグ
 
 /* =====================================================================
    3. CALC  (純粋関数 — DOM非依存)
@@ -663,6 +676,131 @@ function calcGoal(state){
     cumReturn:cumReturn
   };
 }
+
+// 3.9 GitHub自動バックアップ(純ロジック — DOM/state非依存。tests/backup.test.mjs がこのブロックを
+//     マーカーコメントで直接抽出して評価するため、document/state/alert/confirm 等への参照を持ち込まないこと)
+/* ===== BACKUP:PURE:START ===== */
+var BACKUP_BRANCH = "main";
+var BACKUP_PATH = "stock_portforio/portfolio-state.json"; // アプリ名でネームスペースした固定パス
+
+// UTF-8安全なbase64エンコード/デコード(TextEncoder/TextDecoder経由。日本語を含む本文でも壊れない)
+function backupToBase64(text){
+  var bytes = new TextEncoder().encode(text);
+  var binary = "";
+  for(var i=0;i<bytes.length;i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+function backupFromBase64(b64){
+  var binary = atob(String(b64).replace(/\s/g,""));
+  var bytes = new Uint8Array(binary.length);
+  for(var i=0;i<binary.length;i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+// 軽量ハッシュ(FNV-1a 32bit)。暗号強度は不要 — 差分スキップ判定(内容が前回pushと同じならpushしない)専用。
+function backupContentHash(text){
+  var h = 0x811c9dc5;
+  for(var i=0;i<text.length;i++){
+    h ^= text.charCodeAt(i);
+    h = (h + ((h<<1)+(h<<4)+(h<<7)+(h<<8)+(h<<24))) >>> 0;
+  }
+  return h.toString(16);
+}
+function backupShouldSkip(newHash, lastHash){
+  return !!newHash && newHash === lastHash;
+}
+
+// "owner/repo" 形式の文字列をパース。バックアップ先は必ずprivateリポジトリを指定する運用(README/設定画面に明記)。
+function parseBackupRepo(full){
+  var s = String(full||"").trim();
+  var m = /^([^\/\s]+)\/([^\/\s]+)$/.exec(s);
+  if(!m) throw new Error('バックアップ先は "owner/repo" 形式で入力してください(例: kojit1229/personal-data)');
+  return { owner:m[1], repo:m[2] };
+}
+function backupContentsURL(repoFullName){
+  var r = parseBackupRepo(repoFullName);
+  return "https://api.github.com/repos/"+encodeURIComponent(r.owner)+"/"+encodeURIComponent(r.repo)+
+    "/contents/"+BACKUP_PATH.split("/").map(encodeURIComponent).join("/");
+}
+function backupHeaders(token){
+  // 前後の空白除去 + HTTPヘッダーに使えない非Latin-1文字を弾く(taskchute-ipadのgithubHeadersと同型)
+  var clean = String(token||"").trim();
+  if(/[^\x00-\xFF]/.test(clean)){
+    throw new Error("トークンに使用できない文字が含まれています。設定画面で貼り直してください");
+  }
+  return {
+    "Accept": "application/vnd.github+json",
+    "Authorization": "Bearer "+clean,
+    "X-GitHub-Api-Version": "2022-11-28"
+  };
+}
+
+// 30秒デバウンス(delayMsは呼び出し側が指定。テストでは短いdelayを注入して検証する)
+function createDebouncer(fn, delayMs){
+  var timer = null;
+  return {
+    trigger: function(){
+      if(timer) clearTimeout(timer);
+      timer = setTimeout(function(){ timer=null; fn(); }, delayMs);
+    },
+    cancel: function(){
+      if(timer){ clearTimeout(timer); timer=null; }
+    }
+  };
+}
+
+// バックアップ本体からトークンを除去(自己参照防止・漏洩防止)。repoFullName/autoSyncのみ残す。
+function backupSanitizedPayload(s){
+  var copy = JSON.parse(JSON.stringify(s));
+  if(copy.settings && copy.settings.backup){
+    copy.settings.backup = { repoFullName: copy.settings.backup.repoFullName||"", autoSync: !!copy.settings.backup.autoSync };
+  }
+  return copy;
+}
+
+// ローカルデータが実質空かどうか(復元確認をするかどうかの判定に使う)
+function isLocalDataEmpty(s){
+  if(!s) return true;
+  return (!s.trades || !s.trades.length) &&
+    (!s.cashflows || !s.cashflows.length) &&
+    (!s.snapshots || !s.snapshots.length) &&
+    (!s.prices || !Object.keys(s.prices).length);
+}
+
+// GitHub Contents API: SHA取得→PUT更新。fetchImplを注入することでテスト可能にする。
+// config = { repoFullName, token, lastPushedHash }
+async function pushBackupToGitHub(state, config, fetchImpl){
+  fetchImpl = fetchImpl || fetch;
+  var headers = backupHeaders(config.token);
+  var url = backupContentsURL(config.repoFullName);
+  var content = JSON.stringify(backupSanitizedPayload(state), null, 2);
+  var hash = backupContentHash(content);
+  if(backupShouldSkip(hash, config.lastPushedHash)) return { skipped:true, hash:hash };
+
+  var shaResp = await fetchImpl(url+"?ref="+encodeURIComponent(BACKUP_BRANCH), { headers: headers });
+  var sha = "";
+  if(shaResp.status === 200){
+    var info = await shaResp.json();
+    sha = info.sha || "";
+  } else if(shaResp.status !== 404){
+    throw new Error("バックアップ先の確認に失敗しました ("+shaResp.status+")");
+  }
+
+  var putResp = await fetchImpl(url, {
+    method: "PUT",
+    headers: headers,
+    body: JSON.stringify({
+      message: "chore: backup portfolio state",
+      content: backupToBase64(content),
+      branch: BACKUP_BRANCH,
+      sha: sha || undefined
+    })
+  });
+  if(!putResp.ok) throw new Error("バックアップの保存に失敗しました ("+putResp.status+")");
+  var result = await putResp.json();
+  return { skipped:false, hash:hash, sha:(result.content && result.content.sha) || "" };
+}
+/* ===== BACKUP:PURE:END ===== */
 
 /* =====================================================================
    4. CHART  (Canvas 2D)
@@ -1224,10 +1362,31 @@ function renderModal(){
   }
   else if(ui.modal.type==="data"){
     title="データ管理";
+    var bk = state.settings.backup;
     body = '<button class="submit" data-act="export">エクスポート(JSON)</button>'+
       '<button class="submit" style="background:var(--panel2);color:var(--ink);border:1px solid var(--line)" data-act="import-pick">インポート(全置換)</button>'+
       '<input type="file" id="import-file" accept="application/json" style="display:none">'+
-      '<div class="note" style="margin-top:12px">エクスポートは全データをファイル保存。インポートは version 確認後に全置換します。</div>';
+      '<div class="note" style="margin-top:12px">エクスポートは全データをファイル保存。インポートは version 確認後に全置換します。</div>'+
+      '<div class="note" style="margin-top:22px;font-weight:600;color:var(--ink)">GitHub自動バックアップ</div>'+
+      '<div class="note" style="margin:6px 0 12px;line-height:1.8;color:var(--bench)">'+
+        '⚠ バックアップ先は必ず<b>privateリポジトリ</b>を指定してください。このアプリ自体のリポジトリ(相場帳)は'+
+        'GitHub Pagesで公開されているため、ここには置けません(置くと資産データが世界に公開されます)。'+
+        'privateリポジトリが無ければGitHubで新規作成(New repository → Private)してください。'+
+      '</div>'+
+      '<div class="field"><label>バックアップ先リポジトリ(owner/repo)</label>'+
+        '<input type="text" id="bk-repo" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" '+
+        'value="'+esc(bk.repoFullName)+'" placeholder="kojit1229/personal-data(privateリポジトリを指定)"></div>'+
+      '<div class="field" style="margin-top:10px"><label>Fine-grained token(バックアップ先privateリポジトリのContents権限)</label>'+
+        '<input type="password" id="bk-token" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" '+
+        'value="'+esc(bk.token)+'" placeholder="github_pat_..."></div>'+
+      '<button type="button" class="submit" style="margin-top:10px;background:var(--panel2);color:var(--ink);border:1px solid var(--line)" data-act="save-backup-config">バックアップ設定を保存</button>'+
+      '<label style="display:flex;align-items:center;gap:8px;margin-top:14px;font-size:13px">'+
+        '<input type="checkbox" id="bk-autosync" '+(bk.autoSync?"checked":"")+'> 自動バックアップ(変更後30秒でGitHubへ保存)'+
+      '</label>'+
+      '<div class="note" style="margin-top:8px">'+(bk.lastBackupAt ? "最終バックアップ: "+esc(bk.lastBackupAt) : "まだバックアップしていません")+'</div>'+
+      '<button type="button" class="submit" style="margin-top:10px" data-act="backup-now">今すぐバックアップ</button>'+
+      '<button type="button" class="submit" style="background:var(--panel2);color:var(--ink);border:1px solid var(--line);margin-top:8px" data-act="backup-restore-check">GitHubから復元を確認</button>'+
+      '<div class="note" style="margin-top:8px">Tokenはこの端末のブラウザ内にのみ保存されます。バックアップ本体のJSONにはTokenを含めません。</div>';
   }
   root.innerHTML='<div class="modal-bg" data-act="close-modal"><div class="modal" data-stop="1">'+
     '<h3>'+esc(title)+'<span class="x" data-act="close-modal">×</span></h3>'+body+'</div></div>';
@@ -1298,6 +1457,9 @@ document.addEventListener("click", function(e){
   if(act==="save-snapshot"){ saveSnapshot(t.getAttribute("data-month")); return; }
   if(act==="export"){ doExport(); return; }
   if(act==="import-pick"){ el("import-file").click(); return; }
+  if(act==="save-backup-config"){ saveBackupConfig(); return; }
+  if(act==="backup-now"){ runBackupPush(true); return; }
+  if(act==="backup-restore-check"){ checkForRestorableBackup(true); return; }
 }, false);
 
 // input イベント(増し玉警告のライブ更新)
@@ -1308,6 +1470,11 @@ document.addEventListener("input", function(e){
 }, false);
 document.addEventListener("change", function(e){
   if(e.target.id==="import-file"){ doImport(e.target.files[0]); }
+  if(e.target.id==="bk-autosync"){
+    state.settings.backup.autoSync = e.target.checked;
+    if(!save()){ alert("保存に失敗しました"); return; }
+    if(e.target.checked) scheduleBackupIfNeeded();
+  }
 }, false);
 
 // 取引フォーム送信
@@ -1400,7 +1567,10 @@ function saveSnapshot(month){
   closeModal(); render();
 }
 function doExport(){
-  var json=JSON.stringify(state,null,2);
+  // v_backup: エクスポートしたJSONを共有・アップロードしても漏洩しないよう、Tokenは含めない。
+  var payload = JSON.parse(JSON.stringify(state));
+  if(payload.settings && payload.settings.backup) payload.settings.backup.token = "";
+  var json=JSON.stringify(payload,null,2);
   var blob=new Blob([json],{type:"application/json"});
   var url=URL.createObjectURL(blob);
   var a=document.createElement("a");
@@ -1425,6 +1595,98 @@ function doImport(file){
   reader.readAsText(file);
 }
 
+/* ---- GitHub自動バックアップ(I/O — 3.9のBACKUP:PURE関数を使う実行部) ---- */
+function nowStamp(){
+  var d = new Date(); // 引数なしの現在時刻取得のみ許可
+  return todayStr()+" "+pad2(d.getHours())+":"+pad2(d.getMinutes());
+}
+
+var _backupDebouncer = createDebouncer(function(){ runBackupPush(false); }, 30000);
+function scheduleBackupIfNeeded(){
+  var bk = state.settings.backup;
+  if(!bk || !bk.autoSync || !bk.repoFullName || !bk.token) return;
+  if(typeof navigator !== "undefined" && navigator.onLine === false) return;
+  _backupDebouncer.trigger();
+}
+
+var _backupPushInFlight = false;
+async function runBackupPush(explicit){
+  if(_backupPushInFlight){
+    if(explicit) alert("バックアップが進行中です。少し待ってください");
+    return;
+  }
+  var bk = state.settings.backup;
+  if(!bk.repoFullName || !bk.token){
+    if(explicit) alert("バックアップ先(owner/repo)とTokenを設定してください");
+    return;
+  }
+  _backupPushInFlight = true;
+  try{
+    var result = await pushBackupToGitHub(state, bk, fetch);
+    state.settings.backup.lastPushedHash = result.hash;
+    if(!result.skipped) state.settings.backup.lastBackupAt = nowStamp();
+    _skipNextBackupSchedule = true; // このsave()自体がバックアップ完了の記録なので再デバウンスしない
+    save();
+    renderModal();
+    if(explicit) alert(result.skipped ? "変更がないためバックアップをスキップしました" : "バックアップしました");
+  }catch(err){
+    console.warn("バックアップ失敗", err);
+    if(explicit) alert("バックアップに失敗しました: "+err.message);
+  }finally{
+    _backupPushInFlight = false;
+  }
+}
+
+function saveBackupConfig(){
+  var repoFullName = el("bk-repo").value.trim();
+  var token = el("bk-token").value.trim();
+  if(repoFullName){
+    try{ parseBackupRepo(repoFullName); }
+    catch(err){ alert(err.message); return; }
+  }
+  state.settings.backup.repoFullName = repoFullName;
+  state.settings.backup.token = token;
+  if(!save()){ alert("保存に失敗しました"); return; }
+  renderModal();
+  alert("バックアップ設定を保存しました");
+  if(isLocalDataEmpty(state) && repoFullName && token) checkForRestorableBackup(false);
+}
+
+// 起動時(ローカルが実質空のとき)、または「GitHubから復元を確認」ボタンから明示的に呼ばれる。
+// 上書きは必ずユーザー確認(confirm)を経由する — 自動での黙った上書きはしない。
+async function checkForRestorableBackup(explicit){
+  var bk = state.settings.backup;
+  if(!bk.repoFullName || !bk.token){
+    if(explicit) alert("先にバックアップ先(owner/repo)とTokenを設定してください");
+    return;
+  }
+  if(!explicit && !isLocalDataEmpty(state)) return;
+  try{
+    var headers = backupHeaders(bk.token);
+    var url = backupContentsURL(bk.repoFullName);
+    var resp = await fetch(url+"?ref="+encodeURIComponent(BACKUP_BRANCH), { headers: headers });
+    if(resp.status === 404){ if(explicit) alert("GitHub上にバックアップが見つかりませんでした"); return; }
+    if(!resp.ok){ if(explicit) alert("確認に失敗しました ("+resp.status+")"); return; }
+    var payload = await resp.json();
+    var text = backupFromBase64(payload.content || "");
+    var remote = JSON.parse(text);
+    if(!remote || typeof remote.version !== "number"){ if(explicit) alert("バックアップの形式が不正です"); return; }
+    var hasData = (remote.trades && remote.trades.length) || (remote.cashflows && remote.cashflows.length) || (remote.snapshots && remote.snapshots.length);
+    if(!hasData){ if(explicit) alert("GitHub上のバックアップは空でした"); return; }
+    if(!confirm("GitHubにバックアップが見つかりました。復元しますか?\n(現在のローカルデータは上書きされます)")) return;
+    var keepBackupCfg = { repoFullName:bk.repoFullName, token:bk.token, autoSync:bk.autoSync, lastBackupAt:bk.lastBackupAt, lastPushedHash:bk.lastPushedHash };
+    state = migrate(remote);
+    state.settings.backup = keepBackupCfg;
+    _skipNextBackupSchedule = true;
+    if(!save()){ alert("復元後の保存に失敗しました"); return; }
+    buildInputTab(); render(); renderModal();
+    alert("復元しました");
+  }catch(err){
+    console.warn("復元確認に失敗", err);
+    if(explicit) alert("復元確認に失敗しました: "+err.message);
+  }
+}
+
 window.addEventListener("resize", function(){
   if(ui.tab==="home") renderHome();
   if(ui.tab==="analysis") renderAnalysis();
@@ -1435,6 +1697,14 @@ window.addEventListener("resize", function(){
    ===================================================================== */
 buildInputTab();
 render();
+
+// v_backup: ローカルが実質空(≒localStorageが空の状態)で、かつバックアップ先設定が既に分かっている場合のみ、
+// 起動時にバックグラウンドでGitHub上のバックアップ有無を確認し、あれば復元確認を出す(上書きは必ずconfirm経由)。
+// 注: 端末のlocalStorageが完全に空の初回起動では設定自体も空のため、この自動チェックは効かない
+//    (owner/repoとTokenは必ず一度は手動入力が必要 — これは原理的に回避できない)。
+if(isLocalDataEmpty(state) && state.settings.backup.repoFullName && state.settings.backup.token){
+  checkForRestorableBackup(false);
+}
 
 if("serviceWorker" in navigator){
   window.addEventListener("load", function(){
